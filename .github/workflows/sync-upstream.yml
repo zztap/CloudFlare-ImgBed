@@ -32,6 +32,11 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          # Fork-Sync-With-Upstream-action sets origin to UPSTREAM_SYNC_TOKEN.
+          # If checkout leaves GITHUB_TOKEN in http.extraheader, that header
+          # overrides the PAT and GitHub rejects workflow-file updates as a
+          # GitHub App without 'workflows' permission.
+          persist-credentials: false
 
       - name: Check breaking update policy
         id: breaking_guard
@@ -71,14 +76,18 @@ jobs:
           {
             echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
             echo
-            echo "上游同步步骤未能完成。若上游近期修改了 workflow 文件，GitHub 可能会暂停包含 workflow 变更的自动同步；也可能是当前 Fork 的 Actions 权限或同步权限发生了变化。"
+            echo "上游同步步骤未能完成。常见原因："
+            echo "1. checkout 未设置 \`persist-credentials: false\`，导致推送仍使用没有 workflows 权限的 \`GITHUB_TOKEN\`；"
+            echo "2. 仓库 Secret \`UPSTREAM_SYNC_TOKEN\` 缺少更新 workflow 文件的权限（classic PAT 需要 \`repo\` + \`workflow\`；fine-grained PAT 需要对这个仓库开启 Contents 和 Workflows 的读写）。"
             echo
-            echo "The upstream synchronization step could not be completed. If the upstream workflow files changed recently, GitHub may pause automatic synchronization that includes workflow changes. The issue may also be related to Actions or synchronization permissions in this fork."
+            echo "The upstream synchronization step could not be completed. Common causes:"
+            echo "1. checkout did not set \`persist-credentials: false\`, so the push still used \`GITHUB_TOKEN\`, which cannot update workflow files;"
+            echo "2. the \`UPSTREAM_SYNC_TOKEN\` secret lacks permission to update workflow files (classic PAT: \`repo\` + \`workflow\`; fine-grained PAT: Contents and Workflows read/write on this repository)."
             echo
-            echo "建议先在 GitHub 页面手动执行一次 **Sync fork**，确认 Actions 具有读写权限后，再重新运行本工作流。"
+            echo "请检查上述两项后重新运行本工作流。也可先在本机或 GitHub 上把上游 \`main\` 合并进本仓库 \`main\`（不要 force push）。"
             echo
-            echo "Please manually use **Sync fork** on GitHub, confirm that Actions has read and write permissions, and then rerun this workflow."
+            echo "Fix the items above and rerun this workflow. You can also merge upstream \`main\` into this fork's \`main\` locally or on GitHub (do not force-push)."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "[Error] 上游同步未能完成。若上游近期修改了 workflow 文件，请先在 GitHub 页面手动执行一次 Sync Fork，然后重新运行本工作流。"
-          echo "[Error] The upstream sync could not be completed. If the upstream workflow files changed recently, manually run Sync Fork on GitHub and then rerun this workflow."
+          echo "[Error] 上游同步未能完成。请确认 checkout 使用 persist-credentials: false，且 UPSTREAM_SYNC_TOKEN 具有更新 workflow 文件的权限。"
+          echo "[Error] The upstream sync could not be completed. Confirm checkout uses persist-credentials: false and UPSTREAM_SYNC_TOKEN can update workflow files."
           exit 1
