@@ -32,10 +32,10 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          # Fork-Sync-With-Upstream-action sets origin to UPSTREAM_SYNC_TOKEN.
-          # If checkout leaves GITHUB_TOKEN in http.extraheader, that header
-          # overrides the PAT and GitHub rejects workflow-file updates as a
-          # GitHub App without 'workflows' permission.
+          # Keep checkout from storing GITHUB_TOKEN in http.extraheader.
+          # That header would override UPSTREAM_SYNC_TOKEN on push, and GitHub
+          # rejects workflow-file updates made with GITHUB_TOKEN because it
+          # has no 'workflows' permission.
           persist-credentials: false
 
       - name: Check breaking update policy
@@ -50,13 +50,49 @@ jobs:
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
-          test_mode: false
+        shell: bash
+        env:
+          UPSTREAM_SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Merge only the revision fetched and checked by the breaking update guard.
+          # Full history is available (fetch-depth: 0), so the merge base is correct.
+          upstream_ref=refs/remotes/cloudflare-imgbed-upstream/main
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            echo "Fork is already up to date."
+            exit 0
+          fi
+
+          git config user.name "GH Action - Upstream Sync"
+          git config user.email "action@github.com"
+          git log --oneline "HEAD..$upstream_ref"
+
+          if ! git merge --no-edit "$upstream_ref"; then
+            echo "::error::Upstream merge failed. Check the Git output above and resolve any conflicts before retrying."
+            git merge --abort || true
+            exit 1
+          fi
+
+          if [ -z "${UPSTREAM_SYNC_TOKEN:-}" ]; then
+            echo "::error::UPSTREAM_SYNC_TOKEN is not set."
+            exit 1
+          fi
+
+          # Push with UPSTREAM_SYNC_TOKEN through a temporary askpass helper, so the
+          # token is not written into the remote URL or git config.
+          askpass="$(mktemp)"
+          trap 'rm -f "$askpass"' EXIT
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            Username*) echo "x-access-token" ;;
+            *) printf '%s\n' "$UPSTREAM_SYNC_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git push "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:main
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
@@ -77,17 +113,19 @@ jobs:
             echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
             echo
             echo "上游同步步骤未能完成。常见原因："
-            echo "1. checkout 未设置 \`persist-credentials: false\`，导致推送仍使用没有 workflows 权限的 \`GITHUB_TOKEN\`；"
-            echo "2. 仓库 Secret \`UPSTREAM_SYNC_TOKEN\` 缺少更新 workflow 文件的权限（classic PAT 需要 \`repo\` + \`workflow\`；fine-grained PAT 需要对这个仓库开启 Contents 和 Workflows 的读写）。"
+            echo "1. 上游与本 Fork 存在合并冲突，需要先手动合并并解决冲突（不要 force push）；"
+            echo "2. checkout 未设置 \`persist-credentials: false\`，导致推送仍使用没有 workflows 权限的 \`GITHUB_TOKEN\`；"
+            echo "3. 仓库 Secret \`UPSTREAM_SYNC_TOKEN\` 缺少更新 workflow 文件的权限（classic PAT 需要 \`repo\` + \`workflow\`；fine-grained PAT 需要对这个仓库开启 Contents 和 Workflows 的读写）。"
             echo
             echo "The upstream synchronization step could not be completed. Common causes:"
-            echo "1. checkout did not set \`persist-credentials: false\`, so the push still used \`GITHUB_TOKEN\`, which cannot update workflow files;"
-            echo "2. the \`UPSTREAM_SYNC_TOKEN\` secret lacks permission to update workflow files (classic PAT: \`repo\` + \`workflow\`; fine-grained PAT: Contents and Workflows read/write on this repository)."
+            echo "1. a merge conflict between upstream and this fork, which must be merged and resolved manually (do not force-push);"
+            echo "2. checkout did not set \`persist-credentials: false\`, so the push still used \`GITHUB_TOKEN\`, which cannot update workflow files;"
+            echo "3. the \`UPSTREAM_SYNC_TOKEN\` secret lacks permission to update workflow files (classic PAT: \`repo\` + \`workflow\`; fine-grained PAT: Contents and Workflows read/write on this repository)."
             echo
-            echo "请检查上述两项后重新运行本工作流。也可先在本机或 GitHub 上把上游 \`main\` 合并进本仓库 \`main\`（不要 force push）。"
+            echo "请查看上方日志中的具体错误，处理后重新运行本工作流。"
             echo
-            echo "Fix the items above and rerun this workflow. You can also merge upstream \`main\` into this fork's \`main\` locally or on GitHub (do not force-push)."
+            echo "Check the error above, fix it, and rerun this workflow."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "[Error] 上游同步未能完成。请确认 checkout 使用 persist-credentials: false，且 UPSTREAM_SYNC_TOKEN 具有更新 workflow 文件的权限。"
-          echo "[Error] The upstream sync could not be completed. Confirm checkout uses persist-credentials: false and UPSTREAM_SYNC_TOKEN can update workflow files."
+          echo "[Error] 上游同步未能完成。请查看日志：可能是合并冲突，或推送凭据（persist-credentials: false 与 UPSTREAM_SYNC_TOKEN 权限）问题。"
+          echo "[Error] The upstream sync could not be completed. Check the log: it may be a merge conflict, or a push credential problem (persist-credentials: false and UPSTREAM_SYNC_TOKEN permissions)."
           exit 1
