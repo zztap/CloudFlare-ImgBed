@@ -2,7 +2,7 @@ import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import assert from 'node:assert/strict';
 import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { createS3Client, normalizeS3UserAgent } from '../functions/utils/storage/s3Client.js';
+import { createS3Client, isHuggingFaceS3, normalizeS3UserAgent, readS3Object } from '../functions/utils/storage/s3Client.js';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
@@ -222,7 +222,7 @@ describe('read and list files', () => {
 
     async function listConsumers(readFiles, cache) {
         const dependencies = {
-            ...adaptive, readIndex: readFiles, filterTagsByPrefix,
+            ...adaptive, getDatabase, readIndex: readFiles, filterTagsByPrefix,
             fetchOthersConfig: async () => ({
                 randomImageAPI: { enabled: true, allowedDir: 'album' },
                 publicBrowse: { enabled: true, allowedDir: 'album' },
@@ -242,7 +242,9 @@ describe('read and list files', () => {
             put: async () => assert.fail('A failed lookup must not populate the cache'),
         });
         for (const route of Object.values(routes)) {
-            const response = await route.onRequest(context('https://test/?dir=album'));
+            const response = await route.onRequest(createContext('https://test/?dir=album', {
+                env: { img_d1: { prepare() { throw new Error('Database unavailable'); } } }
+            }));
             assert.equal(response.status, 503);
             assert.equal(response.headers.get('Cache-Control'), 'no-store');
         }
@@ -262,14 +264,23 @@ describe('read and list files', () => {
             const request = path => createContext('https://test/' + path, { env: { img_d1: sqlite } });
             const listing = await (await browse.onRequest(request('api/public/list?dir=album'))).json();
             assert.deepEqual(listing.directories, ['album/sub']);
+            assert.equal(listing.totalCount, 2);
+            assert.equal(listing.fileCount, 1);
             assert.deepEqual(listing.files, [{
                 name: 'album/photo.png', metadata: { FileType: 'image/png', FileSize: '1.20', TimeStamp: 1 },
             }]);
+            const next = await browse.onRequest(request('api/public/list?dir=album&recursive=true&start=1&count=1'));
+            assert.deepEqual((await next.json()).files.map(file => file.name), ['album/sub/other.png']);
             const percent = await browse.onRequest(request('api/public/list?dir=album&search=%25'));
             assert.equal(percent.status, 200);
             assert.deepEqual((await percent.json()).files, []);
             const image = await random.onRequest(request('random?dir=album&orientation=portrait'));
             assert.deepEqual(await image.json(), { url: '/file/album/sub/other.png' });
+            await db.deleteFile('album/sub/other.png');
+            const empty = await random.onRequest(request('random?dir=album&orientation=portrait'));
+            assert.deepEqual(await empty.json(), {});
+            const afterDelete = await browse.onRequest(request('api/public/list?dir=album'));
+            assert.equal((await afterDelete.json()).totalCount, 1);
             const suggestions = await tags.onRequest(request('api/manage/tags/autocomplete?prefix=ph'));
             assert.deepEqual((await suggestions.json()).tags, ['photo']);
         } finally {
@@ -280,7 +291,7 @@ describe('read and list files', () => {
     it('keeps content= working through the random API for records without a known type', async () => {
         const previousCaches = globalThis.caches;
         const route = await loadFunction('functions/random/index.js', {
-            ...adaptive,
+            ...adaptive, ...mocks,
             fetchOthersConfig: async () => ({ randomImageAPI: { enabled: true, allowedDir: '' } }),
         });
         try {
@@ -305,7 +316,7 @@ describe('read and list files', () => {
         let reads = 0;
         const requests = [];
         const route = await loadFunction('functions/file/[[path]].js', {
-            ...mocks, ...fileTools, ...imageTransform, createS3Client, normalizeS3UserAgent,
+            ...mocks, ...fileTools, ...imageTransform, createS3Client, normalizeS3UserAgent, isHuggingFaceS3,
             GetObjectCommand, getSignedUrl,
             fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
             resolveS3Credentials: async () => { reads++; return channel; },
@@ -350,11 +361,40 @@ describe('read and list files', () => {
         assert.equal(requests.length, 3);
     });
 
+    it('follows HF bucket downloads without forwarding the S3 signature or losing the range', async () => {
+        const channel = { endpoint: 'https://owner.s3.hf.co', accessKeyId: 'demo', secretAccessKey: 'secret' };
+        const client = createS3Client(channel, { requestHandler: {
+            async handle(request) {
+                assert.equal(request.hostname, 'owner.s3.hf.co');
+                assert.equal(request.path, '/bucket/test.mp4');
+                assert.match(request.headers.authorization, /\/us-east-1\/s3\//);
+                return { response: { statusCode: 302, headers: { location: 'https://cdn.invalid/file' }, body: new Blob().stream() } };
+            },
+        } });
+        const originalFetch = globalThis.fetch;
+        try {
+            globalThis.fetch = async (url, { headers }) => {
+                assert.equal(url, 'https://cdn.invalid/file');
+                assert.equal(headers.has('Authorization'), false);
+                assert.equal(headers.get('Range'), 'bytes=1-');
+                return new Response('bc', { status: 206, headers: { 'Content-Range': 'bytes 1-2/3' } });
+            };
+            const command = new GetObjectCommand({ Bucket: 'bucket', Key: 'test.mp4', Range: 'bytes=1-' });
+            const response = await readS3Object(client, channel, command);
+            assert.equal(response.status, 206);
+            assert.equal(response.headers.get('Content-Range'), 'bytes 1-2/3');
+            assert.equal(await response.text(), 'bc');
+        } finally {
+            globalThis.fetch = originalFetch;
+            client.destroy();
+        }
+    });
+
     it('keeps S3 HEAD and full downloads on the SDK and handles Node range responses', async () => {
         await db.put('photo.jpg', '', { metadata: { Channel: 'S3', FileType: 'image/jpeg' } });
         const commands = [];
         const route = await loadFunction('functions/file/[[path]].js', {
-            ...mocks, ...fileTools, ...imageTransform, GetObjectCommand, HeadObjectCommand,
+            ...mocks, ...fileTools, ...imageTransform, GetObjectCommand, HeadObjectCommand, readS3Object,
             fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
             resolveS3Credentials: async () => ({ bucketName: 'photos', key: 'photo.jpg' }),
             buildCdnFileUrl: () => '',
